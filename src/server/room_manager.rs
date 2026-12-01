@@ -284,6 +284,7 @@ struct RoomUser {
 	team_id: u8,
 
 	member_id: u16,
+	relay_generation: u64,
 
 	signaling_info: ClientSharedSignalingInfo,
 }
@@ -323,6 +324,7 @@ impl RoomUser {
 			member_attr,
 			team_id,
 			member_id: 0,
+			relay_generation: u64::from_le_bytes(super::relay_manager::random()),
 
 			signaling_info,
 		})
@@ -368,6 +370,7 @@ impl RoomUser {
 			member_attr,
 			team_id,
 			member_id: 0,
+			relay_generation: u64::from_le_bytes(super::relay_manager::random()),
 
 			signaling_info,
 		})
@@ -985,6 +988,7 @@ impl Room {
 }
 
 pub struct RoomManager {
+	relay: std::sync::Arc<parking_lot::RwLock<super::relay_manager::RelayManager>>,
 	rooms: HashMap<(ComId, u64), Room>,               // (com_id, roomid)/roomdata
 	room_cnt: HashMap<ComId, u64>,                    // counter per com_id
 	world_rooms: HashMap<(ComId, u32), HashSet<u64>>, // (com_id, worldid)/roomids
@@ -993,8 +997,9 @@ pub struct RoomManager {
 }
 
 impl RoomManager {
-	pub fn new() -> RoomManager {
+	pub fn new(relay: std::sync::Arc<parking_lot::RwLock<super::relay_manager::RelayManager>>) -> RoomManager {
 		RoomManager {
+			relay,
 			rooms: HashMap::new(),
 			room_cnt: HashMap::new(),
 			world_rooms: HashMap::new(),
@@ -1003,6 +1008,11 @@ impl RoomManager {
 		}
 	}
 
+    pub fn relay_member(&self,title:&ComId,room:u64,user:i64)->Option<super::relay_manager::Member>{
+        let r=self.rooms.get(&(*title,room))?;
+        let member=r.users.values().find(|m|m.user_id==user)?;
+        Some(super::relay_manager::Member{id:member.member_id,generation:member.relay_generation})
+    }
 	pub fn room_exists(&self, com_id: &ComId, room_id: u64) -> bool {
 		self.rooms.contains_key(&(*com_id, room_id))
 	}
@@ -1331,6 +1341,7 @@ impl RoomManager {
 			return Err(ErrorType::NotFound);
 		}
 
+		self.relay.write().revoke_member(com_id,room_id,user_id);
 		let room = self.get_mut_room(com_id, room_id);
 		let member_id = room.find_user(user_id);
 		assert!(member_id != 0); // This should never happen as it would mean user_rooms is incoherent
@@ -1393,6 +1404,7 @@ impl RoomManager {
 					self.lobby_rooms.get_mut(&(*com_id, lobby_id)).unwrap().remove(&room_id);
 				}
 				// Remove from global room list
+				self.relay.write().revoke_room(com_id,room_id);
 				self.rooms.remove(&(*com_id, room_id));
 				return Ok((true, user_list));
 			}
@@ -1743,4 +1755,26 @@ impl RoomManager {
 
 		Some(self.user_rooms.get(&user).unwrap().clone())
 	}
+}
+
+#[cfg(test)] mod relay_tests {
+ use super::*;
+ use std::sync::Arc;
+ use parking_lot::RwLock;
+ use crate::server::relay_manager::RelayManager;
+ fn info(user_id:i64)->ClientInfo {ClientInfo{user_id,npid:format!("User{user_id}"),online_name:String::new(),avatar_url:String::new(),token:String::new(),admin:false,stat_agent:false,banned:false}}
+ #[test] fn membership_and_owner_succession(){
+  let relay=Arc::new(RwLock::new(RelayManager::default()));let mut rooms=RoomManager::new(relay.clone());let title=*b"NPUB30154_00";
+  assert!(rooms.relay_member(&title,1,1).is_none());
+  let req=CreateJoinRoomRequest{max_slot:4,world_id:1,team_id:Uint8::new_from_value(0),..Default::default()};
+  rooms.create_room(&title,&req,&info(1),1,ClientSharedSignalingInfo{addr_p2p_ipv4:([0;4],0),addr_p2p_ipv6:None,local_addr_p2p:[0;4]}).unwrap();
+  let join=JoinRoomRequest{room_id:1,team_id:Uint8::new_from_value(0),..Default::default()};
+  rooms.join_room(&title,&join,&info(2),ClientSharedSignalingInfo{addr_p2p_ipv4:([0;4],0),addr_p2p_ipv6:None,local_addr_p2p:[0;4]}).unwrap();
+  let a=rooms.relay_member(&title,1,1).unwrap();let b=rooms.relay_member(&title,1,2).unwrap();
+  assert!(rooms.relay_member(&title,1,3).is_none());assert!(rooms.relay_member(b"OTHER0001_00",1,1).is_none());
+  relay.write().allocate(1,10,title,1,a).unwrap();let saved=relay.write().allocate(2,20,title,1,b).unwrap();
+  rooms.leave_room(&title,1,1).unwrap();assert_eq!(rooms.relay_member(&title,1,2),Some(b));assert_eq!(relay.read().allocations.len(),1);assert!(relay.read().allocations.contains_key(&saved.id));
+  rooms.join_room(&title,&join,&info(1),ClientSharedSignalingInfo{addr_p2p_ipv4:([0;4],0),addr_p2p_ipv6:None,local_addr_p2p:[0;4]}).unwrap();let replacement=rooms.relay_member(&title,1,1).unwrap();assert_ne!(a.generation,replacement.generation);
+  rooms.leave_room(&title,1,2).unwrap();assert!(relay.read().allocations.is_empty());
+ }
 }

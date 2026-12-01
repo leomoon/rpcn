@@ -36,6 +36,7 @@ use score_cache::ScoresCache;
 mod cleaners;
 mod stat_server;
 mod udp_server;
+pub mod relay_manager;
 mod utils;
 use crate::Config;
 use crate::server::database::Database;
@@ -50,6 +51,7 @@ pub struct Server {
 	db_pool: r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
 	gui_room_manager: Arc<RwLock<GuiRoomManager>>,
 	room_manager: Arc<RwLock<RoomManager>>,
+	relay: Arc<RwLock<relay_manager::RelayManager>>,
 	client_infos: Arc<RwLock<HashMap<i64, ClientSharedInfo>>>,
 	score_cache: Arc<ScoresCache>,
 	game_tracker: Arc<GameTracker>,
@@ -151,7 +153,8 @@ impl Server {
 		Server::clean_tus_data(db_pool.get().map_err(|e| format!("Failed to get a database connection: {}", e))?)?;
 
 		let gui_room_manager = Arc::new(RwLock::new(GuiRoomManager::new()));
-		let room_manager = Arc::new(RwLock::new(RoomManager::new()));
+		let relay = Arc::new(RwLock::new(relay_manager::RelayManager::default()));
+		let room_manager = Arc::new(RwLock::new(RoomManager::new(relay.clone())));
 		let client_infos = Arc::new(RwLock::new(HashMap::new()));
 		let game_tracker = Arc::new(GameTracker::new());
 		let cleanup_duty = Arc::new(RwLock::new(HashSet::new()));
@@ -162,6 +165,7 @@ impl Server {
 			db_pool,
 			gui_room_manager,
 			room_manager,
+			relay,
 			client_infos,
 			score_cache,
 			game_tracker,
@@ -212,7 +216,8 @@ impl Server {
 			let exe_path = crate::env::args().next().unwrap_or(String::from("rpcn"));
 			println!("{} --cert-gen", exe_path);
 		})?);
-		let server_config = config_builder.with_no_client_auth().with_cert_resolver(cert_resolver.clone());
+		let mut server_config = config_builder.with_no_client_auth().with_cert_resolver(cert_resolver.clone());
+		if self.config.read().relay.flags()!=0 {server_config.alpn_protocols=vec![relay_manager::ALPN.to_vec()];}
 
 		// Setup Tokio
 		let runtime = runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -235,6 +240,8 @@ impl Server {
 			#[cfg(unix)]
 			install_cert_reload_handler(cert_resolver.clone());
 
+            let relay=self.relay.clone();let mut shutdown=term_watch.recv.clone();
+            tokio::spawn(async move {let mut interval=tokio::time::interval(std::time::Duration::from_secs(1));loop{tokio::select!{_=interval.tick()=>relay.write().expire(),_=shutdown.changed()=>break}}});
 			self.start_udp_server(term_watch.clone()).await?;
 			self.start_stat_server(term_watch.clone(), self.game_tracker.clone()).await?;
 			self.start_cleaner_task(term_watch.clone(), self.db_pool.clone(), self.client_infos.clone()).await;
@@ -262,13 +269,16 @@ impl Server {
 						let acceptor = acceptor.clone();
 						let config = self.config.clone();
 						let db_pool = self.db_pool.clone();
-						let shared = SharedData::new(self.gui_room_manager.clone(), self.room_manager.clone(), self.client_infos.clone(), self.score_cache.clone(), self.game_tracker.clone(), self.cleanup_duty.clone(), self.game_infos.clone());
+						let shared = SharedData::new(self.gui_room_manager.clone(), self.room_manager.clone(), self.client_infos.clone(), self.score_cache.clone(), self.game_tracker.clone(), self.cleanup_duty.clone(), self.game_infos.clone(), self.relay.clone());
 						let servinfo_vec = servinfo_vec.clone();
 						let term_watch = term_watch.clone();
 						let filecleaner_send = filecleaner_send.clone();
 						let fut_client = async move {
 							let mut stream = acceptor.accept(stream).await?;
-							stream.write_all(&servinfo_vec).await?;
+							let negotiated=stream.get_ref().1.alpn_protocol()==Some(relay_manager::ALPN);
+                            let mut greeting=servinfo_vec.as_ref().clone();
+                            if negotiated {greeting.extend(b"RLY1");greeting.extend(1u16.to_le_bytes());greeting.extend(config.read().relay.flags().to_le_bytes());let len=greeting.len()as u32;greeting[3..7].copy_from_slice(&len.to_le_bytes());}
+                            stream.write_all(&greeting).await?;
 							let (mut client, mut tls_reader) = Client::new(config, stream, db_pool, shared, term_watch, filecleaner_send).await;
 							client.process(&mut tls_reader).await;
 							Ok(()) as io::Result<()>

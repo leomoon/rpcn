@@ -3,6 +3,7 @@ mod cmd_admin;
 mod cmd_friend;
 mod cmd_misc;
 mod cmd_room;
+mod cmd_relay;
 mod cmd_room_gui;
 mod cmd_score;
 mod cmd_server;
@@ -173,6 +174,7 @@ impl TerminateWatch {
 pub struct SharedData {
 	gui_room_manager: Arc<RwLock<GuiRoomManager>>,
 	room_manager: Arc<RwLock<RoomManager>>,
+	relay: Arc<RwLock<super::relay_manager::RelayManager>>,
 	client_infos: Arc<RwLock<HashMap<i64, ClientSharedInfo>>>,
 	score_cache: Arc<ScoresCache>,
 	game_tracker: Arc<GameTracker>,
@@ -192,6 +194,8 @@ pub struct Client {
 	terminate_watch: TerminateWatch,
 	filecleaner_send: mpsc::UnboundedSender<(u32, cleaners::FileType)>,
 	current_game: (Option<ComId>, Option<String>),
+	relay_negotiated: bool,
+	relay_login: u64,
 }
 
 #[repr(u8)]
@@ -357,8 +361,10 @@ impl SharedData {
 		game_tracker: Arc<GameTracker>,
 		cleanup_duty: Arc<RwLock<HashSet<i64>>>,
 		game_infos: Arc<RwLock<GameInfos>>,
+		relay: Arc<RwLock<super::relay_manager::RelayManager>>,
 	) -> SharedData {
 		SharedData {
+			relay,
 			gui_room_manager,
 			room_manager,
 			client_infos,
@@ -374,6 +380,7 @@ impl Drop for Client {
 	fn drop(&mut self) {
 		// This code is here instead of at the end of process in case of thread panic to ensure user is properly 'cleaned out' of the system
 		if self.authentified {
+			self.shared.relay.write().revoke_login(self.relay_login);
 			self.shared.cleanup_duty.write().insert(self.client_info.user_id);
 			let mut self_clone = Box::new(self.clone()); // We box the clone in order to avoid stack issues when a lot of users drop(shutdown)
 			self_clone.authentified = false; // Set before spawning to prevent recursive drops if the task is immediately dropped during shutdown
@@ -425,6 +432,7 @@ impl Client {
 			banned: false,
 		};
 
+		let relay_negotiated=tls_stream.get_ref().1.alpn_protocol()==Some(super::relay_manager::ALPN);
 		let (channel_sender, mut channel_receiver) = mpsc::channel::<Vec<u8>>(32);
 		let (tls_reader, mut tls_writer) = io::split(tls_stream);
 
@@ -450,6 +458,8 @@ impl Client {
 				terminate_watch,
 				filecleaner_send,
 				current_game: (None, None),
+				relay_negotiated,
+				relay_login: u64::from_le_bytes(super::relay_manager::random()),
 			},
 			tls_reader,
 		)
@@ -607,6 +617,11 @@ impl Client {
 				reply.extend(&packet_id.to_le_bytes());
 				reply.push(ErrorType::NoError as u8);
 
+                if (0x7000..=0x7003).contains(&command) {
+                    reply.truncate(HEADER_SIZE as usize);reply.extend(self.relay_command(command,&data));
+                    let len=reply.len()as u32;reply[3..7].copy_from_slice(&len.to_le_bytes());
+                    let _=self.channel_sender.send(reply).await;return Ok(());
+                }
 				let mut se_data = StreamExtractor::new(data);
 				let parsed_command: Option<CommandType> = FromPrimitive::from_u16(command);
 

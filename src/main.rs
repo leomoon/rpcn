@@ -23,6 +23,7 @@ pub struct TicketSignInfo {
 }
 
 pub struct Config {
+	pub relay: server::relay_manager::RelayConfig,
 	create_missing: bool, // Creates servers/worlds/lobbies if the client queries for ones but there are none or specific id queries
 	verbosity: tracing::Level,
 	host_ipv4: String,
@@ -41,6 +42,7 @@ pub struct Config {
 impl Config {
 	pub fn new() -> Config {
 		Config {
+			relay: Default::default(),
 			create_missing: true,
 			verbosity: tracing::Level::INFO,
 			host_ipv4: "0.0.0.0".to_string(),
@@ -201,6 +203,7 @@ impl Config {
 		}
 
 		set_admins_list(&mut self.admins_list);
+		self.relay = server::relay_manager::RelayConfig::parse(&config_data)?;
 
 		Ok(())
 	}
