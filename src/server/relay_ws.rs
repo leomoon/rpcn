@@ -543,4 +543,87 @@ mod tests {
 		stop.send(true).unwrap();
 		task.await.unwrap();
 	}
+	#[tokio::test]
+	#[ignore = "requires RPCN_CPP_WSS_RUNNER compiled from the player repository"]
+	async fn native_cpp_wss_through_tls_proxy() {
+		use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
+		let runner = std::env::var("RPCN_CPP_WSS_RUNNER").expect("native WSS runner");
+		let root = std::env::temp_dir().join(format!("rpcn-wss-{}", u64::from_le_bytes(super::super::relay_manager::random())));
+		std::fs::create_dir(&root).unwrap();
+		let cert = root.join("cert.pem");
+		let key = root.join("key.pem");
+		let result = tokio::process::Command::new("openssl")
+			.args([
+				"req",
+				"-x509",
+				"-newkey",
+				"rsa:2048",
+				"-nodes",
+				"-subj",
+				"/CN=localhost",
+				"-addext",
+				"subjectAltName=DNS:localhost",
+				"-days",
+				"1",
+				"-keyout",
+			])
+			.arg(&key)
+			.arg("-out")
+			.arg(&cert)
+			.output()
+			.await
+			.unwrap();
+		assert!(result.status.success());
+		let certificate = std::fs::read(&cert).unwrap();
+		let private_key = std::fs::read(&key).unwrap();
+		let chain = rustls_pemfile::certs(&mut certificate.as_slice()).collect::<Result<Vec<_>, _>>().unwrap();
+		let key = rustls_pemfile::private_key(&mut private_key.as_slice()).unwrap().unwrap();
+		let acceptor = TlsAcceptor::from(Arc::new(ServerConfig::builder().with_no_client_auth().with_single_cert(chain, key).unwrap()));
+		let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let backend_address = backend.local_addr().unwrap();
+		let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = proxy.local_addr().unwrap();
+		let mut config = configuration();
+		config.wss_url = format!("wss://localhost:{}/custom-relay", address.port());
+		let mut manager = RelayManager::default();
+		let a = allocate(&mut manager, 1, 1);
+		let b = allocate(&mut manager, 2, 1);
+		for id in [a.id, b.id] {
+			manager.allocations.get_mut(&id).unwrap().issue_ticket(&config);
+		}
+		let a = manager.allocations[&a.id].clone();
+		let b = manager.allocations[&b.id].clone();
+		let mut reply = vec![0];
+		reply.extend(a.reply(&config));
+		let input = root.join("allocation.bin");
+		std::fs::write(&input, reply).unwrap();
+		let manager = Arc::new(RwLock::new(manager));
+		let (stop, shutdown) = tokio::sync::watch::channel(false);
+		let backend_task = tokio::spawn(serve(backend, config, manager.clone(), shutdown));
+		let proxy_task = tokio::spawn(async move {
+			let (stream, _) = proxy.accept().await.unwrap();
+			let mut tls = acceptor.accept(stream).await.unwrap();
+			let mut target = TcpStream::connect(backend_address).await.unwrap();
+			let _ = tokio::io::copy_bidirectional(&mut tls, &mut target).await;
+		});
+		let mut peer = login(backend_address, &b).await;
+		let child = tokio::process::Command::new(runner).arg(&input).arg(&cert).kill_on_drop(true).output();
+		let echo = async {
+			for size in [0, 4096, 65507] {
+				let Message::Binary(bytes) = next(&mut peer).await else { panic!("binary") };
+				let (sender, target, payload) = decode(&bytes).unwrap();
+				assert_eq!(sender, a.member);
+				assert_eq!(target, b.member);
+				assert_eq!(payload.len(), size);
+				peer.send(Message::Binary(encode(&Datagram::new(&b, &a, payload.to_vec())).into())).await.unwrap();
+			}
+		};
+		let (result, ()) = timeout(Duration::from_secs(10), async { tokio::join!(child, echo) }).await.unwrap();
+		let result = result.unwrap();
+		assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+		stop.send(true).unwrap();
+		backend_task.await.unwrap();
+		proxy_task.abort();
+		std::fs::remove_dir_all(root).unwrap();
+	}
 }
