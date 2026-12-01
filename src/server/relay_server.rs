@@ -2,6 +2,7 @@
 use super::{
 	Server,
 	client::TerminateWatch,
+	relay_hub::Datagram,
 	relay_manager::{Allocation, Id, Member, RelayManager, random},
 };
 use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
@@ -146,8 +147,6 @@ impl Budget {
 #[derive(Default)]
 struct UdpState {
 	bindings: HashMap<Id, Binding>,
-	accounts: HashMap<i64, Budget>,
-	rooms: HashMap<([u8; 12], u64), Budget>,
 	received: u64,
 	forwarded: u64,
 	rejected: u64,
@@ -160,8 +159,7 @@ impl UdpState {
 		if a.expires <= Instant::now() {
 			return None;
 		}
-		if !self.accounts.entry(a.user).or_insert_with(Budget::new).take(b.len(), 256 * 1024, 1024) || !self.rooms.entry((a.title, a.room)).or_insert_with(Budget::new).take(b.len(), 1024 * 1024, 4096)
-		{
+		if !manager.hub.allow(&a, b.len()) {
 			return None;
 		}
 		let frame = open(&a, true, b)?;
@@ -186,14 +184,16 @@ impl UdpState {
 					binding.pending = None;
 					if let Some(saved) = manager.allocations.get_mut(&id) {
 						saved.bound = true;
+						saved.binding_generation = saved.binding_generation.checked_add(1)?;
 					}
+					manager.hub.ws.remove(&id);
 					manager.notify_ready(id);
 					return binding.encode(&a, 2, zero, challenge.to_vec()).map(|b| (source, b));
 				}
 			}
 			return None;
 		}
-		if binding.endpoint != Some(source) {
+		if binding.endpoint != Some(source) || manager.hub.ws.contains_key(&id) {
 			return None;
 		}
 		if frame.kind == 4 && frame.member == zero && frame.payload.len() <= 16 {
@@ -201,34 +201,54 @@ impl UdpState {
 		}
 		if frame.kind == 8 && frame.member == zero {
 			binding.endpoint = None;
+			if let Some(saved) = manager.allocations.get_mut(&id) {
+				saved.bound = false;
+			}
 			return None;
 		}
 		if frame.kind != 3 {
 			return None;
 		}
-		let destination = manager
-			.allocations
-			.values()
-			.find(|other| other.title == a.title && other.room == a.room && other.member == frame.member && other.id != a.id && other.expires > Instant::now())?;
+		let destination = manager.destination(&a, frame.member)?;
+		if manager.hub.ws.contains_key(&destination.id) {
+			let current = manager.allocations.get(&id)?.clone();
+			if manager.enqueue_ws(Datagram::new(&current, &destination, frame.payload)) {
+				self.forwarded += 1;
+			}
+			return None;
+		}
 		let target = self.bindings.get_mut(&destination.id)?;
 		let endpoint = target.endpoint?;
-		let bytes = target.encode(destination, 3, a.member, frame.payload)?;
+		let bytes = target.encode(&destination, 3, a.member, frame.payload)?;
 		self.forwarded += 1;
 		Some((endpoint, bytes))
 	}
 	fn cleanup(&mut self, m: &RelayManager) {
 		self.bindings.retain(|id, _| m.allocations.contains_key(id));
-		self.accounts.retain(|id, _| m.allocations.values().any(|a| a.user == *id));
-		self.rooms.retain(|room, _| m.allocations.values().any(|a| (a.title, a.room) == *room));
 	}
 }
 pub async fn serve(socket: UdpSocket, relay: Arc<RwLock<RelayManager>>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+	let (tx, mut incoming) = tokio::sync::mpsc::channel::<Datagram>(256);
+	relay.write().hub.udp = Some(tx);
 	let mut buffer = [0; MAX_PACKET + 1];
 	let mut state = UdpState::default();
 	let mut global = Budget::new();
 	let mut interval = tokio::time::interval(Duration::from_secs(1));
 	loop {
 		tokio::select! {
+		 item = incoming.recv() => {
+			if let Some(d) = item {
+				let outgoing = { let m = relay.read();
+					if d.valid(&m) && !m.hub.ws.contains_key(&d.target) {
+						state.bindings.get_mut(&d.target).and_then(|binding| {
+							let endpoint = binding.endpoint?;
+							binding.encode(m.allocations.get(&d.target)?, 3, d.sender, d.payload).map(|b| (endpoint,b))
+						})
+					} else { None }
+				};
+				if let Some((address,bytes)) = outgoing { let _ = socket.send_to(&bytes,address).await; }
+			}
+		 },
 		 result=socket.recv_from(&mut buffer)=>{let Ok((len,source))=result else{break};if len>MAX_PACKET||!global.take(len,8*1024*1024,8192){continue}let outgoing={let mut manager=relay.write();state.process(&mut manager,&buffer[..len],source)};
 		  if let Some((address,bytes))=outgoing{let _=socket.send_to(&bytes,address).await;}else{state.rejected+=1;}
 		 },
@@ -391,7 +411,6 @@ mod tests {
 		m.revoke_login(1);
 		state.cleanup(&m);
 		assert!(state.bindings.is_empty());
-		assert!(state.accounts.is_empty());
 	}
 	#[tokio::test]
 	async fn four_peers_real_socket() {

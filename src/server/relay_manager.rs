@@ -8,6 +8,7 @@ use std::{
 };
 
 pub const ALPN: &[u8] = b"rpcn-relay/1";
+pub const TICKET_LIFETIME: Duration = Duration::from_secs(30);
 pub const LIFETIME: Duration = Duration::from_secs(60);
 pub type Id = [u8; 16];
 pub fn random<const N: usize>() -> [u8; N] {
@@ -99,6 +100,7 @@ pub struct Allocation {
 	pub user: i64,
 	pub npid: String,
 	pub bound: bool,
+	pub binding_generation: u64,
 	pub login: u64,
 	pub title: ComId,
 	pub room: u64,
@@ -109,8 +111,16 @@ pub struct Allocation {
 	pub up_prefix: [u8; 4],
 	pub down_prefix: [u8; 4],
 	pub ticket: Vec<u8>,
+	pub ticket_expires: Instant,
+	pub ticket_audience: String,
 }
 impl Allocation {
+	pub fn issue_ticket(&mut self, config: &RelayConfig) {
+		self.ticket = if config.ws_bind.is_some() { random::<32>().to_vec() } else { Vec::new() };
+		self.ticket_expires = Instant::now() + TICKET_LIFETIME;
+		self.ticket_audience = config.wss_url.clone();
+	}
+
 	pub fn reply(&self, c: &RelayConfig) -> Vec<u8> {
 		let mut b = Vec::new();
 		b.extend(self.id);
@@ -135,12 +145,14 @@ impl Allocation {
 pub struct RelayManager {
 	pub allocations: HashMap<Id, Allocation>,
 	pub channels: HashMap<u64, tokio::sync::mpsc::Sender<Vec<u8>>>,
+	pub hub: super::relay_hub::Hub,
 }
 impl RelayManager {
 	fn remove_where(&mut self, reason: u8, predicate: impl Fn(&Allocation) -> bool) {
 		let ids: Vec<_> = self.allocations.values().filter(|a| predicate(a)).map(|a| a.id).collect();
 		for id in ids {
 			if let Some(a) = self.allocations.remove(&id) {
+				self.hub.ws.remove(&id);
 				for other in self.allocations.values().filter(|peer| peer.title == a.title && peer.room == a.room) {
 					if let Some(channel) = self.channels.get(&other.login) {
 						let mut body = Vec::new();
@@ -170,9 +182,13 @@ impl RelayManager {
 		let active: std::collections::HashSet<_> = self.allocations.values().map(|a| a.login).collect();
 		self.channels.retain(|login, _| active.contains(login));
 	}
+	pub fn release(&mut self, id: Id) {
+		self.remove_where(1, |a| a.id == id);
+	}
 	pub fn expire(&mut self) {
 		let now = Instant::now();
 		self.remove_where(3, |a| a.expires <= now);
+		self.hub.cleanup(&self.allocations);
 	}
 	pub fn allocate(&mut self, user: i64, login: u64, title: ComId, room: u64, member: Member) -> Result<Allocation, u8> {
 		self.expire();
@@ -192,6 +208,7 @@ impl RelayManager {
 			user,
 			npid: String::new(),
 			bound: false,
+			binding_generation: 0,
 			login,
 			title,
 			room,
@@ -201,7 +218,9 @@ impl RelayManager {
 			downstream: random(),
 			up_prefix: random(),
 			down_prefix: random(),
-			ticket: random::<32>().to_vec(),
+			ticket: Vec::new(),
+			ticket_expires: Instant::now(),
+			ticket_audience: String::new(),
 		};
 		self.allocations.insert(a.id, a.clone());
 		Ok(a)

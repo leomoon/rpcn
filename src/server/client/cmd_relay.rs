@@ -1,5 +1,5 @@
 use super::*;
-use crate::server::relay_manager::{Id, LIFETIME, random};
+use crate::server::relay_manager::{Id, LIFETIME};
 impl Client {
 	pub(super) fn relay_command(&self, command: u16, data: &[u8]) -> Vec<u8> {
 		let failure = |code| vec![code];
@@ -24,8 +24,9 @@ impl Client {
 			let mut allocated = relay.allocate(self.client_info.user_id, self.relay_login, title, room, member);
 			if let Ok(a) = allocated.as_mut() {
 				a.npid = self.client_info.npid.clone();
+				a.issue_ticket(&config);
 				if let Some(saved) = relay.allocations.get_mut(&a.id) {
-					saved.npid = a.npid.clone();
+					*saved = a.clone();
 				}
 			}
 			relay.channels.insert(self.relay_login, self.channel_sender.clone());
@@ -53,15 +54,15 @@ impl Client {
 				return failure(1);
 			}
 			if rooms.relay_member(&a.title, a.room, a.user) != Some(a.member) {
-				relay.allocations.remove(&id);
+				relay.release(id);
 				return failure(1);
 			}
 			if command == 0x7002 {
-				relay.allocations.remove(&id);
+				relay.release(id);
 				return vec![0];
 			}
 			a.expires = std::time::Instant::now() + LIFETIME;
-			a.ticket = random::<32>().to_vec();
+			a.issue_ticket(&config);
 			let mut b = vec![0];
 			b.extend(60u32.to_le_bytes());
 			b.extend((a.ticket.len() as u16).to_le_bytes());
