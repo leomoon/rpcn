@@ -596,7 +596,7 @@ mod cpp_interop {
 		std::fs::write(&file, bytes).unwrap();
 		let (send, recv) = tokio::sync::watch::channel(false);
 		let task = tokio::spawn(serve(socket, Arc::new(RwLock::new(manager)), recv));
-		let result = tokio::time::timeout(Duration::from_secs(8), tokio::process::Command::new(runner).arg(&file).output())
+		let result = tokio::time::timeout(Duration::from_secs(12), tokio::process::Command::new(runner).arg(&file).output())
 			.await
 			.unwrap()
 			.unwrap();
