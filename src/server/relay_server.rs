@@ -153,10 +153,10 @@ struct UdpState {
 	rejected: u64,
 }
 impl UdpState {
-	fn process(&mut self, manager: &RelayManager, b: &[u8], source: SocketAddr) -> Option<(SocketAddr, Vec<u8>)> {
+	fn process(&mut self, manager: &mut RelayManager, b: &[u8], source: SocketAddr) -> Option<(SocketAddr, Vec<u8>)> {
 		self.received += 1;
 		let id: Id = b.get(8..24)?.try_into().ok()?;
-		let a = manager.allocations.get(&id)?;
+		let a = manager.allocations.get(&id)?.clone();
 		if a.expires <= Instant::now() {
 			return None;
 		}
@@ -164,7 +164,7 @@ impl UdpState {
 		{
 			return None;
 		}
-		let frame = open(a, true, b)?;
+		let frame = open(&a, true, b)?;
 		let binding = self.bindings.entry(id).or_default();
 		if !binding.window.accept(frame.seq) {
 			return None;
@@ -177,14 +177,18 @@ impl UdpState {
 			let challenge = random();
 			binding.pending = Some((source, challenge, Instant::now()));
 			binding.challenge_at = Some(Instant::now());
-			return binding.encode(a, 6, zero, challenge.to_vec()).map(|b| (source, b));
+			return binding.encode(&a, 6, zero, challenge.to_vec()).map(|b| (source, b));
 		}
 		if frame.kind == 7 && frame.member == zero {
 			if let Some((address, challenge, at)) = binding.pending {
 				if address == source && at.elapsed() < Duration::from_secs(5) && frame.payload == challenge {
 					binding.endpoint = Some(source);
 					binding.pending = None;
-					return binding.encode(a, 2, zero, challenge.to_vec()).map(|b| (source, b));
+					if let Some(saved) = manager.allocations.get_mut(&id) {
+						saved.bound = true;
+					}
+					manager.notify_ready(id);
+					return binding.encode(&a, 2, zero, challenge.to_vec()).map(|b| (source, b));
 				}
 			}
 			return None;
@@ -193,7 +197,7 @@ impl UdpState {
 			return None;
 		}
 		if frame.kind == 4 && frame.member == zero && frame.payload.len() <= 16 {
-			return binding.encode(a, 5, zero, frame.payload).map(|b| (source, b));
+			return binding.encode(&a, 5, zero, frame.payload).map(|b| (source, b));
 		}
 		if frame.kind == 8 && frame.member == zero {
 			binding.endpoint = None;
@@ -225,7 +229,7 @@ pub async fn serve(socket: UdpSocket, relay: Arc<RwLock<RelayManager>>, mut shut
 	let mut interval = tokio::time::interval(Duration::from_secs(1));
 	loop {
 		tokio::select! {
-		 result=socket.recv_from(&mut buffer)=>{let Ok((len,source))=result else{break};if len>MAX_PACKET||!global.take(len,8*1024*1024,8192){continue}let outgoing={let manager=relay.read();state.process(&manager,&buffer[..len],source)};
+		 result=socket.recv_from(&mut buffer)=>{let Ok((len,source))=result else{break};if len>MAX_PACKET||!global.take(len,8*1024*1024,8192){continue}let outgoing={let mut manager=relay.write();state.process(&mut manager,&buffer[..len],source)};
 		  if let Some((address,bytes))=outgoing{let _=socket.send_to(&bytes,address).await;}else{state.rejected+=1;}
 		 },
 		 _=interval.tick()=>{let manager=relay.read();state.cleanup(&manager);},
@@ -295,7 +299,7 @@ mod tests {
 			},
 		)
 		.unwrap();
-		let (dest, challenge) = state.process(&m, &bytes, old).unwrap();
+		let (dest, challenge) = state.process(&mut m, &bytes, old).unwrap();
 		assert_eq!(dest, old);
 		assert_eq!(challenge.len(), bytes.len());
 		assert!(state.bindings[&a.id].endpoint.is_none());
@@ -303,7 +307,7 @@ mod tests {
 		assert!(
 			state
 				.process(
-					&m,
+					&mut m,
 					&seal(
 						&a,
 						true,
@@ -323,7 +327,7 @@ mod tests {
 		assert!(
 			state
 				.process(
-					&m,
+					&mut m,
 					&seal(
 						&a,
 						true,
@@ -343,7 +347,7 @@ mod tests {
 		state.bindings.get_mut(&a.id).unwrap().challenge_at = None;
 		let challenge = state
 			.process(
-				&m,
+				&mut m,
 				&seal(
 					&a,
 					true,
@@ -364,7 +368,7 @@ mod tests {
 		assert!(
 			state
 				.process(
-					&m,
+					&mut m,
 					&seal(
 						&a,
 						true,
@@ -484,17 +488,37 @@ mod tests {
 	}
 }
 
-#[cfg(test)]mod cpp_interop {
- use super::*;
- use super::super::relay_manager::RelayConfig;
- #[tokio::test]
- #[ignore = "requires RPCN_CPP_RELAY_RUNNER compiled from the player repository"]
- async fn native_cpp_binding(){
-  let runner=std::env::var("RPCN_CPP_RELAY_RUNNER").expect("native C++ relay fixture path");
-  let socket=UdpSocket::bind("127.0.0.1:0").await.unwrap();let addr=socket.local_addr().unwrap();let mut manager=RelayManager::default();let a=manager.allocate(1,1,*b"NPUB30154_00",1,Member{id:16,generation:7}).unwrap();
-  let config=RelayConfig{udp_bind:Some(addr),udp_host:"127.0.0.1".to_string(),udp_port:addr.port(),..Default::default()};
-  let mut bytes=vec![0];bytes.extend(a.reply(&config));let file=std::env::temp_dir().join(format!("rpcn-cpp-{}.bin",u64::from_le_bytes(random())));std::fs::write(&file,bytes).unwrap();
-  let(send,recv)=tokio::sync::watch::channel(false);let task=tokio::spawn(serve(socket,Arc::new(RwLock::new(manager)),recv));
-  let result=tokio::time::timeout(Duration::from_secs(8),tokio::process::Command::new(runner).arg(&file).output()).await.unwrap().unwrap();std::fs::remove_file(file).unwrap();let _=send.send(true);task.await.unwrap();assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
- }
+#[cfg(test)]
+mod cpp_interop {
+	use super::super::relay_manager::RelayConfig;
+	use super::*;
+	#[tokio::test]
+	#[ignore = "requires RPCN_CPP_RELAY_RUNNER compiled from the player repository"]
+	async fn native_cpp_binding() {
+		let runner = std::env::var("RPCN_CPP_RELAY_RUNNER").expect("native C++ relay fixture path");
+		let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let addr = socket.local_addr().unwrap();
+		let mut manager = RelayManager::default();
+		let a = manager.allocate(1, 1, *b"NPUB30154_00", 1, Member { id: 16, generation: 7 }).unwrap();
+		let config = RelayConfig {
+			udp_bind: Some(addr),
+			udp_host: "127.0.0.1".to_string(),
+			udp_port: addr.port(),
+			..Default::default()
+		};
+		let mut bytes = vec![0];
+		bytes.extend(a.reply(&config));
+		let file = std::env::temp_dir().join(format!("rpcn-cpp-{}.bin", u64::from_le_bytes(random())));
+		std::fs::write(&file, bytes).unwrap();
+		let (send, recv) = tokio::sync::watch::channel(false);
+		let task = tokio::spawn(serve(socket, Arc::new(RwLock::new(manager)), recv));
+		let result = tokio::time::timeout(Duration::from_secs(8), tokio::process::Command::new(runner).arg(&file).output())
+			.await
+			.unwrap()
+			.unwrap();
+		std::fs::remove_file(file).unwrap();
+		let _ = send.send(true);
+		task.await.unwrap();
+		assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+	}
 }

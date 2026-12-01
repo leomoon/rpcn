@@ -21,7 +21,13 @@ impl Client {
 				return failure(1);
 			};
 			let mut relay = self.shared.relay.write();
-			let allocated = relay.allocate(self.client_info.user_id, self.relay_login, title, room, member);
+			let mut allocated = relay.allocate(self.client_info.user_id, self.relay_login, title, room, member);
+			if let Ok(a) = allocated.as_mut() {
+				a.npid = self.client_info.npid.clone();
+				if let Some(saved) = relay.allocations.get_mut(&a.id) {
+					saved.npid = a.npid.clone();
+				}
+			}
 			relay.channels.insert(self.relay_login, self.channel_sender.clone());
 			match allocated {
 				Ok(a) => {

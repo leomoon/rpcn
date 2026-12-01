@@ -97,6 +97,8 @@ pub struct Allocation {
 	pub id: Id,
 	pub epoch: Id,
 	pub user: i64,
+	pub npid: String,
+	pub bound: bool,
 	pub login: u64,
 	pub title: ComId,
 	pub room: u64,
@@ -139,6 +141,20 @@ impl RelayManager {
 		let ids: Vec<_> = self.allocations.values().filter(|a| predicate(a)).map(|a| a.id).collect();
 		for id in ids {
 			if let Some(a) = self.allocations.remove(&id) {
+				for other in self.allocations.values().filter(|peer| peer.title == a.title && peer.room == a.room) {
+					if let Some(channel) = self.channels.get(&other.login) {
+						let mut body = Vec::new();
+						body.extend(other.id);
+						body.extend(other.epoch);
+						a.member.encode(&mut body);
+						let mut packet = vec![2];
+						packet.extend(0x7003u16.to_le_bytes());
+						packet.extend(57u32.to_le_bytes());
+						packet.extend(0u64.to_le_bytes());
+						packet.extend(body);
+						let _ = channel.try_send(packet);
+					}
+				}
 				if let Some(channel) = self.channels.get(&a.login) {
 					let mut b = vec![2];
 					b.extend(0x7002u16.to_le_bytes());
@@ -174,6 +190,8 @@ impl RelayManager {
 			id: random(),
 			epoch: random(),
 			user,
+			npid: String::new(),
+			bound: false,
 			login,
 			title,
 			room,
@@ -187,6 +205,31 @@ impl RelayManager {
 		};
 		self.allocations.insert(a.id, a.clone());
 		Ok(a)
+	}
+	pub fn notify_ready(&self, id: Id) {
+		let Some(a) = self.allocations.get(&id) else { return };
+		for other in self
+			.allocations
+			.values()
+			.filter(|other| other.id != a.id && other.title == a.title && other.room == a.room && other.bound && other.expires > Instant::now())
+		{
+			for (own, peer) in [(a, other), (other, a)] {
+				if let Some(channel) = self.channels.get(&own.login) {
+					let mut body = Vec::new();
+					body.extend(own.id);
+					body.extend(own.epoch);
+					peer.member.encode(&mut body);
+					body.extend(1u64.to_le_bytes());
+					string(&mut body, &peer.npid);
+					let mut packet = vec![2];
+					packet.extend(0x7000u16.to_le_bytes());
+					packet.extend((15u32 + body.len() as u32).to_le_bytes());
+					packet.extend(0u64.to_le_bytes());
+					packet.extend(body);
+					let _ = channel.try_send(packet);
+				}
+			}
+		}
 	}
 	pub fn revoke_login(&mut self, login: u64) {
 		self.remove_where(2, |a| a.login == login);
@@ -224,6 +267,36 @@ mod tests {
 		m.expire();
 		assert!(m.allocations.is_empty());
 	}
+	#[test]
+	fn ready_and_departed_are_generation_scoped() {
+		let mut m = RelayManager::default();
+		let title = *b"NPUB30154_00";
+		let a = m.allocate(1, 10, title, 1, Member { id: 16, generation: 100 }).unwrap();
+		let b = m.allocate(2, 20, title, 1, Member { id: 32, generation: 200 }).unwrap();
+		for (id, name) in [(a.id, "RelayA"), (b.id, "RelayB")] {
+			let entry = m.allocations.get_mut(&id).unwrap();
+			entry.npid = name.to_string();
+			entry.bound = true;
+		}
+		let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(8);
+		let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(8);
+		m.channels.insert(10, tx_a);
+		m.channels.insert(20, tx_b);
+		m.notify_ready(a.id);
+		let notice = rx_a.try_recv().unwrap();
+		assert_eq!(u16::from_le_bytes(notice[1..3].try_into().unwrap()), 0x7000);
+		assert_eq!(&notice[15..31], &a.id);
+		assert!(notice.ends_with(b"RelayB"));
+		assert!(rx_b.try_recv().unwrap().ends_with(b"RelayA"));
+		m.revoke_member(&title, 1, 1);
+		let notice = rx_b.try_recv().unwrap();
+		assert_eq!(notice.len(), 57);
+		assert_eq!(&notice[15..31], &b.id);
+		assert_eq!(u16::from_le_bytes(notice[1..3].try_into().unwrap()), 0x7003);
+		assert_eq!(u64::from_le_bytes(notice[49..57].try_into().unwrap()), 100);
+		assert_eq!(u16::from_le_bytes(rx_a.try_recv().unwrap()[1..3].try_into().unwrap()), 0x7002);
+	}
+
 	#[test]
 	fn configuration() {
 		assert_eq!(RelayConfig::parse(&HashMap::new()).unwrap().flags(), 0);
