@@ -37,6 +37,7 @@ mod cleaners;
 mod stat_server;
 mod udp_server;
 pub mod relay_manager;
+mod relay_server;
 mod utils;
 use crate::Config;
 use crate::server::database::Database;
@@ -243,6 +244,7 @@ impl Server {
             let relay=self.relay.clone();let mut shutdown=term_watch.recv.clone();
             tokio::spawn(async move {let mut interval=tokio::time::interval(std::time::Duration::from_secs(1));loop{tokio::select!{_=interval.tick()=>relay.write().expire(),_=shutdown.changed()=>break}}});
 			self.start_udp_server(term_watch.clone()).await?;
+            self.start_relay_udp(term_watch.clone()).await?;
 			self.start_stat_server(term_watch.clone(), self.game_tracker.clone()).await?;
 			self.start_cleaner_task(term_watch.clone(), self.db_pool.clone(), self.client_infos.clone()).await;
 			self.start_filecleaner_task(term_watch.clone(), filecleaner_recv).await;
