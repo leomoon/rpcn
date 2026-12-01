@@ -10,6 +10,33 @@ impl Client {
 		if config.flags() == 0 {
 			return failure(3);
 		}
+		if command == 0x7003 {
+			if data.len() != 51 {
+				return failure(4);
+			}
+			let id: Id = data[..16].try_into().unwrap();
+			let epoch: Id = data[16..32].try_into().unwrap();
+			let target = crate::server::relay_manager::Member {
+				id: u16::from_le_bytes(data[32..34].try_into().unwrap()),
+				generation: u64::from_le_bytes(data[34..42].try_into().unwrap()),
+			};
+			let generation = u64::from_le_bytes(data[42..50].try_into().unwrap());
+			let rooms = self.shared.room_manager.read();
+			let mut relay = self.shared.relay.write();
+			let Some(a) = relay.allocations.get(&id) else { return failure(2) };
+			if a.epoch != epoch || a.login != self.relay_login || a.user != self.client_info.user_id || rooms.relay_member(&a.title, a.room, a.user) != Some(a.member) {
+				return failure(1);
+			}
+			return match relay.select_route(id, target, generation, data[50]) {
+				Ok(()) => {
+					let mut b = vec![0];
+					target.encode(&mut b);
+					b.extend(generation.to_le_bytes());
+					b
+				}
+				Err(code) => failure(code),
+			};
+		}
 		if command == 0x7000 {
 			if data.len() != 20 {
 				return failure(4);
@@ -32,6 +59,7 @@ impl Client {
 			relay.channels.insert(self.relay_login, self.channel_sender.clone());
 			match allocated {
 				Ok(a) => {
+					relay.notify_ready(a.id);
 					let mut b = vec![0];
 					b.extend(a.reply(&config));
 					b

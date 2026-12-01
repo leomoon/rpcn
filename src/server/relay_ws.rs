@@ -33,12 +33,12 @@ fn encode(d: &Datagram) -> Vec<u8> {
 	let mut b = b"RLD1".to_vec();
 	d.sender.encode(&mut b);
 	d.recipient.encode(&mut b);
-	b.extend(1u64.to_le_bytes());
+	b.extend(d.route_generation.to_le_bytes());
 	b.extend((d.payload.len() as u32).to_le_bytes());
 	b.extend(&d.payload);
 	b
 }
-fn decode(b: &[u8]) -> Option<(Member, Member, &[u8])> {
+fn decode(b: &[u8]) -> Option<(Member, Member, u64, &[u8])> {
 	if b.len() < 36 || b.len() > MAX_MESSAGE || &b[..4] != b"RLD1" {
 		return None;
 	}
@@ -48,10 +48,15 @@ fn decode(b: &[u8]) -> Option<(Member, Member, &[u8])> {
 			generation: u64::from_le_bytes(b.get(offset + 2..offset + 10)?.try_into().ok()?),
 		})
 	};
-	if u64::from_le_bytes(b[24..32].try_into().ok()?) != 1 || u32::from_le_bytes(b[32..36].try_into().ok()?) as usize != b.len() - 36 {
+	if u32::from_le_bytes(b[32..36].try_into().ok()?) as usize != b.len() - 36 {
 		return None;
 	}
-	Some((member(4)?, member(14)?, &b[36..]))
+	let sender = member(4)?;
+	let target = member(14)?;
+	if sender.id == 0 || sender.generation == 0 || target.id == 0 || target.generation == 0 {
+		return None;
+	}
+	Some((sender, target, u64::from_le_bytes(b[24..32].try_into().ok()?), &b[36..]))
 }
 impl RelayManager {
 	fn authenticate_ws(&mut self, bytes: &[u8], audience: &str, tx: mpsc::Sender<Datagram>) -> Option<Allocation> {
@@ -86,7 +91,7 @@ impl RelayManager {
 		if !self.ws_current(id, generation) {
 			return false;
 		}
-		let Some((sender, target, payload)) = decode(bytes) else {
+		let Some((sender, target, generation, payload)) = decode(bytes) else {
 			return false;
 		};
 		let a = self.allocations[&id].clone();
@@ -99,7 +104,11 @@ impl RelayManager {
 		let Some(b) = self.destination(&a, target) else {
 			return true;
 		};
-		let d = Datagram::new(&a, &b, payload.to_vec());
+		let mut d = Datagram::new(&a, &b, payload.to_vec());
+		d.route_generation = generation;
+		if !d.valid(self) {
+			return true;
+		}
 		if self.hub.ws.contains_key(&b.id) {
 			self.enqueue_ws(d);
 		} else if payload.len() <= MAX_UDP_GUEST {
@@ -335,14 +344,14 @@ mod tests {
 		wa.send(Message::Frame(Frame::message(bytes[..100].to_vec(), OpCode::Data(Data::Binary), false))).await.unwrap();
 		wa.send(Message::Frame(Frame::message(bytes[100..].to_vec(), OpCode::Data(Data::Continue), true))).await.unwrap();
 		let Message::Binary(received) = next(&mut wb).await else { panic!("binary expected") };
-		let (sender, target, p) = decode(&received).unwrap();
+		let (sender, target, _, p) = decode(&received).unwrap();
 		assert_eq!(sender, a.member);
 		assert_eq!(target, b.member);
 		assert_eq!(p, payload);
 		// Empty datagrams retain their boundary and identities.
 		d.payload.clear();
 		wa.send(Message::Binary(encode(&d).into())).await.unwrap();
-		assert_eq!(decode(next(&mut wb).await.into_data().as_ref()).unwrap().2.len(), 0);
+		assert_eq!(decode(next(&mut wb).await.into_data().as_ref()).unwrap().3.len(), 0);
 		let cross = Datagram::new(&a, &outside, vec![1]);
 		wa.send(Message::Binary(encode(&cross).into())).await.unwrap();
 		assert!(timeout(Duration::from_millis(40), wb.next()).await.is_err());
@@ -374,6 +383,7 @@ mod tests {
 				&a,
 				true,
 				&UdpFrame {
+					route_generation: 1,
 					kind: 1,
 					seq: 0,
 					member: zero,
@@ -391,6 +401,7 @@ mod tests {
 				&a,
 				true,
 				&UdpFrame {
+					route_generation: 1,
 					kind: 7,
 					seq: 1,
 					member: zero,
@@ -409,6 +420,7 @@ mod tests {
 				&a,
 				true,
 				&UdpFrame {
+					route_generation: 1,
 					kind: 3,
 					seq: 2,
 					member: b.member,
@@ -420,7 +432,7 @@ mod tests {
 		.await
 		.unwrap();
 		let Message::Binary(bytes) = next(&mut ws).await else { panic!("binary expected") };
-		let (sender, target, payload) = decode(&bytes).unwrap();
+		let (sender, target, _, payload) = decode(&bytes).unwrap();
 		assert_eq!(sender, a.member);
 		assert_eq!(target, b.member);
 		assert_eq!(payload, [1, 2, 3]);
@@ -436,6 +448,7 @@ mod tests {
 				&a,
 				true,
 				&UdpFrame {
+					route_generation: 1,
 					kind: 3,
 					seq: 3,
 					member: b.member,
@@ -448,7 +461,7 @@ mod tests {
 		.unwrap();
 		assert!(timeout(Duration::from_millis(40), ws.next()).await.is_err());
 		wa.send(Message::Binary(encode(&Datagram::new(&a, &b, vec![7])).into())).await.unwrap();
-		assert_eq!(decode(next(&mut ws).await.into_data().as_ref()).unwrap().2, [7]);
+		assert_eq!(decode(next(&mut ws).await.into_data().as_ref()).unwrap().3, [7]);
 		m.write().revoke_member(&a.title, a.room, a.user);
 		assert!(matches!(next(&mut wa).await, Message::Close(_)));
 		stop.send(true).unwrap();
@@ -611,7 +624,7 @@ mod tests {
 		let echo = async {
 			for size in [0, 4096, 65507] {
 				let Message::Binary(bytes) = next(&mut peer).await else { panic!("binary") };
-				let (sender, target, payload) = decode(&bytes).unwrap();
+				let (sender, target, _, payload) = decode(&bytes).unwrap();
 				assert_eq!(sender, a.member);
 				assert_eq!(target, b.member);
 				assert_eq!(payload.len(), size);

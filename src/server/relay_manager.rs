@@ -146,6 +146,7 @@ pub struct RelayManager {
 	pub allocations: HashMap<Id, Allocation>,
 	pub channels: HashMap<u64, tokio::sync::mpsc::Sender<Vec<u8>>>,
 	pub hub: super::relay_hub::Hub,
+	pub pairs: HashMap<(Id, Id), super::relay_routes::PairRoute>,
 }
 impl RelayManager {
 	fn remove_where(&mut self, reason: u8, predicate: impl Fn(&Allocation) -> bool) {
@@ -153,6 +154,7 @@ impl RelayManager {
 		for id in ids {
 			if let Some(a) = self.allocations.remove(&id) {
 				self.hub.ws.remove(&id);
+				self.pairs.retain(|(a, b), _| *a != id && *b != id);
 				for other in self.allocations.values().filter(|peer| peer.title == a.title && peer.room == a.room) {
 					if let Some(channel) = self.channels.get(&other.login) {
 						let mut body = Vec::new();
@@ -230,7 +232,7 @@ impl RelayManager {
 		for other in self
 			.allocations
 			.values()
-			.filter(|other| other.id != a.id && other.title == a.title && other.room == a.room && other.bound && other.expires > Instant::now())
+			.filter(|other| other.id != a.id && other.title == a.title && other.room == a.room && other.expires > Instant::now())
 		{
 			for (own, peer) in [(a, other), (other, a)] {
 				if let Some(channel) = self.channels.get(&own.login) {

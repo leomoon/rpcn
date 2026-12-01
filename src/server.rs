@@ -40,6 +40,7 @@ pub mod relay_manager;
 mod relay_server;
 mod relay_hub;
 mod relay_ws;
+mod relay_routes;
 mod utils;
 use crate::Config;
 use crate::server::database::Database;

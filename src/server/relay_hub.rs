@@ -7,7 +7,7 @@ use std::{
 use tokio::sync::mpsc;
 
 pub const MAX_GUEST: usize = 65507;
-pub const MAX_UDP_GUEST: usize = 1126;
+pub const MAX_UDP_GUEST: usize = 1118;
 pub const QUEUE_AGE: Duration = Duration::from_secs(1);
 
 pub struct Budget {
@@ -49,6 +49,7 @@ pub struct Datagram {
 	pub recipient: Member,
 	pub payload: Vec<u8>,
 	pub created: Instant,
+	pub route_generation: u64,
 }
 impl Datagram {
 	pub fn new(a: &Allocation, b: &Allocation, payload: Vec<u8>) -> Self {
@@ -63,12 +64,14 @@ impl Datagram {
 			recipient: b.member,
 			payload,
 			created: Instant::now(),
+			route_generation: 1,
 		}
 	}
 	pub fn valid(&self, m: &RelayManager) -> bool {
 		let Some(a) = m.allocations.get(&self.source) else { return false };
 		let Some(b) = m.allocations.get(&self.target) else { return false };
-		self.created.elapsed() < QUEUE_AGE
+		m.relay_data_allowed(a.id, b.id, self.route_generation, &self.payload)
+			&& self.created.elapsed() < QUEUE_AGE
 			&& a.bound
 			&& b.bound
 			&& a.id != b.id

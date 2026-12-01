@@ -50,15 +50,21 @@ pub struct Frame {
 	pub seq: u64,
 	pub member: Member,
 	pub payload: Vec<u8>,
+	pub route_generation: u64,
 }
 pub fn seal(a: &Allocation, up: bool, frame: &Frame) -> Option<Vec<u8>> {
-	if !(1..=8).contains(&frame.kind) || frame.payload.len() > MAX_PACKET - HEADER - 16 {
+	let mut plaintext = Vec::new();
+	if frame.kind == 3 {
+		plaintext.extend(frame.route_generation.to_le_bytes());
+	}
+	plaintext.extend(&frame.payload);
+	if !(1..=8).contains(&frame.kind) || plaintext.len() > MAX_PACKET - HEADER - 16 {
 		return None;
 	}
 	let mut b = b"RLY1".to_vec();
 	b.push(1);
 	b.push(frame.kind);
-	b.extend((frame.payload.len() as u16).to_le_bytes());
+	b.extend((plaintext.len() as u16).to_le_bytes());
 	b.extend(a.id);
 	b.extend(a.epoch);
 	b.extend(frame.seq.to_le_bytes());
@@ -68,7 +74,7 @@ pub fn seal(a: &Allocation, up: bool, frame: &Frame) -> Option<Vec<u8>> {
 	let mut nonce = prefix.to_vec();
 	nonce.extend(frame.seq.to_le_bytes());
 	let mut tag = [0; 16];
-	let encrypted = encrypt_aead(Cipher::chacha20_poly1305(), key, Some(&nonce), &b, &frame.payload, &mut tag).ok()?;
+	let encrypted = encrypt_aead(Cipher::chacha20_poly1305(), key, Some(&nonce), &b, &plaintext, &mut tag).ok()?;
 	b.extend(encrypted);
 	b.extend(tag);
 	Some(b)
@@ -89,8 +95,24 @@ pub fn open(a: &Allocation, up: bool, b: &[u8]) -> Option<Frame> {
 	let mut nonce = if up { a.up_prefix.to_vec() } else { a.down_prefix.to_vec() };
 	nonce.extend(seq.to_le_bytes());
 	let key = if up { &a.upstream } else { &a.downstream };
-	let payload = decrypt_aead(Cipher::chacha20_poly1305(), key, Some(&nonce), &b[..HEADER], &b[HEADER..HEADER + len], &b[HEADER + len..]).ok()?;
-	Some(Frame { kind: b[5], seq, member, payload })
+	let mut payload = decrypt_aead(Cipher::chacha20_poly1305(), key, Some(&nonce), &b[..HEADER], &b[HEADER..HEADER + len], &b[HEADER + len..]).ok()?;
+	let route_generation = if b[5] == 3 {
+		if payload.len() < 8 {
+			return None;
+		}
+		let generation = u64::from_le_bytes(payload[..8].try_into().ok()?);
+		payload.drain(..8);
+		generation
+	} else {
+		0
+	};
+	Some(Frame {
+		kind: b[5],
+		seq,
+		member,
+		payload,
+		route_generation,
+	})
 }
 struct Binding {
 	window: Window,
@@ -111,10 +133,35 @@ impl Default for Binding {
 	}
 }
 impl Binding {
+	fn encode_data(&mut self, a: &Allocation, member: Member, payload: Vec<u8>, route_generation: u64) -> Option<Vec<u8>> {
+		let seq = self.seq;
+		self.seq = self.seq.checked_add(1)?;
+		seal(
+			a,
+			false,
+			&Frame {
+				kind: 3,
+				seq,
+				member,
+				payload,
+				route_generation,
+			},
+		)
+	}
 	fn encode(&mut self, a: &Allocation, kind: u8, member: Member, payload: Vec<u8>) -> Option<Vec<u8>> {
 		let seq = self.seq;
 		self.seq = self.seq.checked_add(1)?;
-		seal(a, false, &Frame { kind, seq, member, payload })
+		seal(
+			a,
+			false,
+			&Frame {
+				kind,
+				seq,
+				member,
+				payload,
+				route_generation: 1,
+			},
+		)
 	}
 }
 struct Budget {
@@ -210,16 +257,23 @@ impl UdpState {
 			return None;
 		}
 		let destination = manager.destination(&a, frame.member)?;
+		if !manager.relay_data_allowed(a.id, destination.id, frame.route_generation, &frame.payload) {
+			return None;
+		}
 		if manager.hub.ws.contains_key(&destination.id) {
 			let current = manager.allocations.get(&id)?.clone();
-			if manager.enqueue_ws(Datagram::new(&current, &destination, frame.payload)) {
+			if manager.enqueue_ws({
+				let mut d = Datagram::new(&current, &destination, frame.payload);
+				d.route_generation = frame.route_generation;
+				d
+			}) {
 				self.forwarded += 1;
 			}
 			return None;
 		}
 		let target = self.bindings.get_mut(&destination.id)?;
 		let endpoint = target.endpoint?;
-		let bytes = target.encode(&destination, 3, a.member, frame.payload)?;
+		let bytes = target.encode_data(&destination, a.member, frame.payload, frame.route_generation)?;
 		self.forwarded += 1;
 		Some((endpoint, bytes))
 	}
@@ -242,7 +296,7 @@ pub async fn serve(socket: UdpSocket, relay: Arc<RwLock<RelayManager>>, mut shut
 					if d.valid(&m) && !m.hub.ws.contains_key(&d.target) {
 						state.bindings.get_mut(&d.target).and_then(|binding| {
 							let endpoint = binding.endpoint?;
-							binding.encode(m.allocations.get(&d.target)?, 3, d.sender, d.payload).map(|b| (endpoint,b))
+							binding.encode_data(m.allocations.get(&d.target)?, d.sender, d.payload,d.route_generation).map(|b| (endpoint,b))
 						})
 					} else { None }
 				};
@@ -280,6 +334,7 @@ mod tests {
 		let mut m = RelayManager::default();
 		let a = allocation(&mut m, 1, 1);
 		let f = Frame {
+			route_generation: 1,
 			kind: 3,
 			seq: 9,
 			member: Member { id: 2, generation: 1 },
@@ -312,6 +367,7 @@ mod tests {
 			&a,
 			true,
 			&Frame {
+				route_generation: 1,
 				kind: 1,
 				seq: 0,
 				member: zero,
@@ -332,6 +388,7 @@ mod tests {
 						&a,
 						true,
 						&Frame {
+							route_generation: 1,
 							kind: 7,
 							seq: 1,
 							member: zero,
@@ -352,6 +409,7 @@ mod tests {
 						&a,
 						true,
 						&Frame {
+							route_generation: 1,
 							kind: 7,
 							seq: 2,
 							member: zero,
@@ -372,6 +430,7 @@ mod tests {
 					&a,
 					true,
 					&Frame {
+						route_generation: 1,
 						kind: 1,
 						seq: 3,
 						member: zero,
@@ -393,6 +452,7 @@ mod tests {
 						&a,
 						true,
 						&Frame {
+							route_generation: 1,
 							kind: 7,
 							seq: 4,
 							member: zero,
@@ -432,6 +492,7 @@ mod tests {
 					a,
 					true,
 					&Frame {
+						route_generation: 1,
 						kind: 1,
 						seq: 0,
 						member: zero,
@@ -451,6 +512,7 @@ mod tests {
 					a,
 					true,
 					&Frame {
+						route_generation: 1,
 						kind: 7,
 						seq: 1,
 						member: zero,
@@ -471,6 +533,7 @@ mod tests {
 					continue;
 				}
 				let f = Frame {
+					route_generation: 1,
 					kind: 3,
 					seq: 10 + j as u64,
 					member: allocations[j].member,
@@ -485,6 +548,7 @@ mod tests {
 			}
 		}
 		let f = Frame {
+			route_generation: 1,
 			kind: 3,
 			seq: 50,
 			member: outside.member,
@@ -495,6 +559,7 @@ mod tests {
 		assert!(tokio::time::timeout(Duration::from_millis(40), peers[1].recv(&mut b)).await.is_err());
 		manager.write().revoke_member(&allocations[1].title, 1, 2);
 		let f = Frame {
+			route_generation: 1,
 			kind: 3,
 			seq: 51,
 			member: allocations[1].member,
