@@ -483,3 +483,18 @@ mod tests {
 		task.await.unwrap();
 	}
 }
+
+#[cfg(test)]mod cpp_interop {
+ use super::*;
+ use super::super::relay_manager::RelayConfig;
+ #[tokio::test]
+ #[ignore = "requires RPCN_CPP_RELAY_RUNNER compiled from the player repository"]
+ async fn native_cpp_binding(){
+  let runner=std::env::var("RPCN_CPP_RELAY_RUNNER").expect("native C++ relay fixture path");
+  let socket=UdpSocket::bind("127.0.0.1:0").await.unwrap();let addr=socket.local_addr().unwrap();let mut manager=RelayManager::default();let a=manager.allocate(1,1,*b"NPUB30154_00",1,Member{id:16,generation:7}).unwrap();
+  let config=RelayConfig{udp_bind:Some(addr),udp_host:"127.0.0.1".to_string(),udp_port:addr.port(),..Default::default()};
+  let mut bytes=vec![0];bytes.extend(a.reply(&config));let file=std::env::temp_dir().join(format!("rpcn-cpp-{}.bin",u64::from_le_bytes(random())));std::fs::write(&file,bytes).unwrap();
+  let(send,recv)=tokio::sync::watch::channel(false);let task=tokio::spawn(serve(socket,Arc::new(RwLock::new(manager)),recv));
+  let result=tokio::time::timeout(Duration::from_secs(8),tokio::process::Command::new(runner).arg(&file).output()).await.unwrap().unwrap();std::fs::remove_file(file).unwrap();let _=send.send(true);task.await.unwrap();assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+ }
+}
