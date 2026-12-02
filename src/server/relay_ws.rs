@@ -157,11 +157,14 @@ async fn connection(stream: TcpStream, config: RelayConfig, relay: Arc<RwLock<Re
 		timeout(WRITE_TIMEOUT, ws.send(Message::Binary(b"RLA1\0".to_vec().into()))).await.ok()?.ok()?;
 		let mut tick = tokio::time::interval(Duration::from_secs(1));
 		let mut last_ping = Instant::now();
+		let mut metrics = super::relay_server::Metrics::default();
+		let mut metrics_at = Instant::now();
 		let mut pending: Option<(Vec<u8>, Instant)> = None;
 		loop {
 			tokio::select! {
 				_ = shutdown.changed() => break,
 				_ = tick.tick() => {
+					if config.metrics && metrics_at.elapsed()>=Duration::from_secs(5) {metrics.report("wss-queue-to-send");metrics_at=Instant::now();}
 					if !relay.read().ws_current(id,generation) || pending.as_ref().is_some_and(|(_,at)| at.elapsed() >= Duration::from_secs(15)) { break; }
 					if pending.is_none() && last_ping.elapsed() >= Duration::from_secs(5) {
 						let nonce = super::relay_manager::random::<8>().to_vec();
@@ -172,7 +175,9 @@ async fn connection(stream: TcpStream, config: RelayConfig, relay: Arc<RwLock<Re
 				item = incoming.recv() => {
 					let Some(d) = item else { break };
 					if !d.valid(&relay.read()) { continue; }
+					let queued_at=d.created;
 					timeout(WRITE_TIMEOUT, ws.send(Message::Binary(encode(&d).into()))).await.ok()?.ok()?;
+					if config.metrics {metrics.observe(queued_at.elapsed());}
 				},
 				item = ws.next() => {
 					match item {

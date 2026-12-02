@@ -281,7 +281,46 @@ impl UdpState {
 		self.bindings.retain(|id, _| m.allocations.contains_key(id));
 	}
 }
-pub async fn serve(socket: UdpSocket, relay: Arc<RwLock<RelayManager>>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+// Aggregate only local durations and counts, never identities, payloads or keys.
+#[derive(Default)]
+pub(super) struct Metrics {
+	pub(super) count: u64,
+	pub(super) total_us: u64,
+	pub(super) maximum_us: u64,
+	pub(super) oversized: u64,
+	pub(super) budget: u64,
+	pub(super) no_output: u64,
+	pub(super) send_errors: u64,
+}
+impl Metrics {
+	pub(super) fn observe(&mut self, elapsed: Duration) {
+		let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+		self.count = self.count.saturating_add(1);
+		self.total_us = self.total_us.saturating_add(us);
+		self.maximum_us = self.maximum_us.max(us);
+	}
+	pub(super) fn report(&mut self, transport: &str) {
+		tracing::info!(
+			transport,
+			count = self.count,
+			mean_us = self.total_us.checked_div(self.count).unwrap_or(0),
+			maximum_us = self.maximum_us,
+			oversized = self.oversized,
+			budget_denied = self.budget,
+			no_output = self.no_output,
+			send_errors = self.send_errors,
+			"relay metrics (no_output includes handled controls and rejected packets)"
+		);
+		*self = Self::default();
+	}
+}
+
+pub async fn serve(socket: UdpSocket, relay: Arc<RwLock<RelayManager>>, shutdown: tokio::sync::watch::Receiver<bool>) {
+	serve_with_metrics(socket, relay, shutdown, false).await;
+}
+async fn serve_with_metrics(socket: UdpSocket, relay: Arc<RwLock<RelayManager>>, mut shutdown: tokio::sync::watch::Receiver<bool>, metrics_enabled: bool) {
+	let mut metrics = Metrics::default();
+	let mut reported = Instant::now();
 	let (tx, mut incoming) = tokio::sync::mpsc::channel::<Datagram>(256);
 	relay.write().hub.udp = Some(tx);
 	let mut buffer = [0; MAX_PACKET + 1];
@@ -303,10 +342,22 @@ pub async fn serve(socket: UdpSocket, relay: Arc<RwLock<RelayManager>>, mut shut
 				if let Some((address,bytes)) = outgoing { let _ = socket.send_to(&bytes,address).await; }
 			}
 		 },
-		 result=socket.recv_from(&mut buffer)=>{let Ok((len,source))=result else{break};if len>MAX_PACKET||!global.take(len,8*1024*1024,8192){continue}let outgoing={let mut manager=relay.write();state.process(&mut manager,&buffer[..len],source)};
-		  if let Some((address,bytes))=outgoing{let _=socket.send_to(&bytes,address).await;}else{state.rejected+=1;}
+		 result=socket.recv_from(&mut buffer)=>{
+			let Ok((len,source))=result else{break};
+			if len>MAX_PACKET { if metrics_enabled { metrics.oversized+=1; } continue; }
+			if !global.take(len,8*1024*1024,8192) { if metrics_enabled { metrics.budget+=1; } continue; }
+			let begin=metrics_enabled.then(Instant::now);
+			let outgoing={let mut manager=relay.write();state.process(&mut manager,&buffer[..len],source)};
+			if let Some((address,bytes))=outgoing {
+				let sent=socket.send_to(&bytes,address).await;
+				if metrics_enabled && sent.is_err() { metrics.send_errors+=1; }
+			} else { state.rejected+=1; if metrics_enabled { metrics.no_output+=1; } }
+			if let Some(begin)=begin { metrics.observe(begin.elapsed()); }
 		 },
-		 _=interval.tick()=>{let manager=relay.read();state.cleanup(&manager);},
+		 _=interval.tick()=>{
+			{let manager=relay.read();state.cleanup(&manager);}
+			if metrics_enabled && reported.elapsed()>=Duration::from_secs(5) {metrics.report("udp-receive-to-forward");reported=Instant::now();}
+		 },
 		 _=shutdown.changed()=>break
 		}
 	}
@@ -318,11 +369,26 @@ impl Server {
 		if let Some(bind) = bind {
 			let socket = UdpSocket::bind(bind).await?;
 			tracing::info!(address=%socket.local_addr()?,"Relay UDP listener ready");
-			tokio::spawn(serve(socket, self.relay.clone(), shutdown.recv));
+			let metrics_enabled = self.config.read().relay.metrics;
+			tokio::spawn(serve_with_metrics(socket, self.relay.clone(), shutdown.recv, metrics_enabled));
 		}
 		Ok(())
 	}
 }
+#[cfg(test)]
+mod metric_tests {
+	use super::*;
+	#[test]
+	fn aggregate_durations_remain_bounded_and_reset() {
+		let mut metrics = Metrics::default();
+		metrics.observe(Duration::from_micros(10));
+		metrics.observe(Duration::from_micros(30));
+		assert_eq!((metrics.count, metrics.total_us, metrics.maximum_us), (2, 40, 30));
+		metrics.report("test");
+		assert_eq!((metrics.count, metrics.total_us, metrics.maximum_us), (0, 0, 0));
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

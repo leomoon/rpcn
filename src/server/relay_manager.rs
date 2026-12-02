@@ -18,6 +18,7 @@ pub fn random<const N: usize>() -> [u8; N] {
 }
 #[derive(Clone, Default)]
 pub struct RelayConfig {
+	pub metrics: bool,
 	pub udp_bind: Option<SocketAddr>,
 	pub udp_host: String,
 	pub udp_port: u16,
@@ -38,6 +39,7 @@ impl RelayConfig {
 			}
 		};
 		let c = Self {
+			metrics: data.get("relay_metrics").unwrap_or(&"false").parse().map_err(|_| invalid())?,
 			udp_bind: bind("relay_udp_bind")?,
 			udp_host: data.get("relay_udp_public_host").unwrap_or(&"").to_string(),
 			udp_port: data.get("relay_udp_public_port").unwrap_or(&"0").parse().map_err(|_| invalid())?,
@@ -321,6 +323,9 @@ mod tests {
 	#[test]
 	fn configuration() {
 		assert_eq!(RelayConfig::parse(&HashMap::new()).unwrap().flags(), 0);
+		assert!(!RelayConfig::parse(&HashMap::new()).unwrap().metrics);
+		assert!(RelayConfig::parse(&HashMap::from([("relay_metrics", "true")])).unwrap().metrics);
+		assert!(RelayConfig::parse(&HashMap::from([("relay_metrics", "invalid")])).is_err());
 		let mut d = HashMap::from([("relay_udp_bind", "0.0.0.0:3659")]);
 		assert!(RelayConfig::parse(&d).is_err());
 		d.insert("relay_udp_public_host", "example.test");
